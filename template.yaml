@@ -1,0 +1,200 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: Lambda (Container Image) + VPC + NAT Gateway (IP FIJA ETERNA)x
+
+# -------------------------------------------------------------------------
+# 1. PARAMETROS (Aquí definimos tu IP Fija)
+# -------------------------------------------------------------------------
+Parameters:
+  MyManualEipId:
+    Type: String
+    Description: "Allocation ID de la IP Fija Manual (54.89.121.230)"
+    # 👇 ESTE ES EL ID QUE VIMOS EN TU IMAGEN ANTERIOR
+    Default: "eipalloc-0dfe4b0e30a09fbe5"
+
+Globals:
+  Function:
+    Timeout: 300
+    MemorySize: 512
+    LoggingConfig:
+      LogFormat: JSON
+
+Resources:
+  # -------------------------------------------------------------------------
+  # RED (VPC, Subnets)
+  # -------------------------------------------------------------------------
+  MyVPC:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.0.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags:
+        - Key: Name
+          Value: Lambda-AzureSQL-VPC
+
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+
+  AttachGateway:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref MyVPC
+      InternetGatewayId: !Ref InternetGateway
+
+  PublicSubnet:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref MyVPC
+      CidrBlock: 10.0.0.0/24
+      MapPublicIpOnLaunch: true
+      AvailabilityZone: !Select [0, !GetAZs ""]
+
+  PublicRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref MyVPC
+
+  PublicRoute:
+    Type: AWS::EC2::Route
+    DependsOn: AttachGateway
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+
+  PublicSubnetRouteAssoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnet
+      RouteTableId: !Ref PublicRouteTable
+
+  # -------------------------------------------------------------------------
+  # NAT GATEWAY CON IP FIJA MANUAL
+  # -------------------------------------------------------------------------
+  # Nota: Ya no existe el recurso "NatEIP" porque usamos la tuya.
+  
+  NatGateway:
+    Type: AWS::EC2::NatGateway
+    DependsOn: AttachGateway
+    Properties:
+      # 👇 AQUÍ CONECTAMOS EL NAT A TU IP COMPRADA
+      AllocationId: !Ref MyManualEipId
+      SubnetId: !Ref PublicSubnet
+
+  # -------------------------------------------------------------------------
+  # SUBREDES PRIVADAS (Donde vive la Lambda)
+  # -------------------------------------------------------------------------
+  PrivateSubnet1:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref MyVPC
+      CidrBlock: 10.0.1.0/24
+      AvailabilityZone: !Select [0, !GetAZs ""]
+
+  PrivateSubnet2:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref MyVPC
+      CidrBlock: 10.0.2.0/24
+      AvailabilityZone: !Select [1, !GetAZs ""]
+
+  PrivateRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref MyVPC
+
+  PrivateDefaultRoute:
+    Type: AWS::EC2::Route
+    Properties:
+      RouteTableId: !Ref PrivateRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      NatGatewayId: !Ref NatGateway
+
+  PrivateSubnet1Assoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PrivateSubnet1
+      RouteTableId: !Ref PrivateRouteTable
+
+  PrivateSubnet2Assoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PrivateSubnet2
+      RouteTableId: !Ref PrivateRouteTable
+
+  
+
+  # -------------------------------------------------------------------------
+  # SEGURIDAD
+  # -------------------------------------------------------------------------
+  LambdaSG:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Lambda SG con salida permitida
+      VpcId: !Ref MyVPC
+      SecurityGroupEgress:
+        - IpProtocol: -1
+          CidrIp: 0.0.0.0/0
+
+  # -------------------------------------------------------------------------
+  # FUNCIÓN LAMBDA (Docker Image)
+  # -------------------------------------------------------------------------
+  AzureSqlConnectorFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      PackageType: Image
+      Architectures:
+        - x86_64
+      
+      VpcConfig:
+        SecurityGroupIds:
+          - !Ref LambdaSG
+        SubnetIds:
+          - !Ref PrivateSubnet1
+          - !Ref PrivateSubnet2
+      
+      Policies:
+          # Permisos básicos de ejecución y VPC
+          - AWSLambdaBasicExecutionRole
+          - VPCAccessPolicy: {}
+          
+          # Permiso ESPECÍFICO para leer tu secreto
+          - Statement:
+              - Effect: Allow
+                Action:
+                  - secretsmanager:GetSecretValue
+                # Usamos el ARN de tu imagen, pero con un * al final
+                # para ignorar los 6 caracteres aleatorios (-GMpk98) ok
+                Resource: "arn:aws:secretsmanager:us-east-1:619071314054:secret:prod/monitoreo/credenciales-*"
+
+          - Statement:
+            - Effect: Allow
+              Action:
+                - s3:PutObject
+              Resource: "arn:aws:s3:::monitoreo-caserones-datalake/*"
+              # Nota: El '/*' al final es vital, significa "cualquier archivo dentro del bucket"
+      Events:
+        EjecucionCronometrada:
+          Type: Schedule
+          Properties:
+            # Cron: Minuto 15, repite cada 15.
+            # Ejecuta a los min: 15, 30 y 45 de cada hora.
+            Schedule: cron(15/15 * * * ? *)
+            Name: ReglaCada15Min
+            Enabled: True
+      Environment:
+        Variables:
+          SECRET_NAME: "prod/monitoreo/credenciales"
+         
+
+    # 👇 ESTO APUNTA A LA CARPETA DONDE MOVISTE LOS ARCHIVOS
+    Metadata:
+      Dockerfile: Dockerfile
+      DockerContext: .
+      DockerTag: v1
+
+Outputs:
+  PublicNATIP:
+    Description: IP publica fija ETERNA para whitelisting en Azure SQL
+    Value: !Ref MyManualEipId

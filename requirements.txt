@@ -1,0 +1,5 @@
+pyodbc
+requests
+pymysql
+boto3
+tzdata

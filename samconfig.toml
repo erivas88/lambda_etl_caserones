@@ -1,0 +1,9 @@
+version = 0.1
+[default.deploy.parameters]
+stack_name = "dockervpc"
+resolve_s3 = true
+s3_prefix = "dockervpc"
+region = "us-east-1"
+confirm_changeset = true
+capabilities = "CAPABILITY_IAM"
+image_repositories = ["AzureSqlConnectorFunction=619071314054.dkr.ecr.us-east-1.amazonaws.com/dockervpc7dc53c44/azuresqlconnectorfunctiond7c0cbacrepo"]
